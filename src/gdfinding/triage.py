@@ -35,8 +35,8 @@ def _count(value, low, high):
 def _like(pattern, value):
     out = []
     for char in pattern:
-        out.append(re.escape(char))
-    return re.fullmatch("".join(out), value, re.IGNORECASE) is not None
+        out.append(".*" if char == "*" else re.escape(char))
+    return re.search("".join(out), value, re.IGNORECASE | re.DOTALL) is not None
 
 
 def _field_value(finding, field):
@@ -49,7 +49,7 @@ def _criterion_true(criterion, finding):
     expected = criterion["value"]
     actual = _field_value(finding, field)
     if op == "equals":
-        return actual == expected
+        return actual.lower() == expected.lower()
     if op == "contains":
         if "*" in expected:
             return _like(expected, actual)
@@ -89,6 +89,8 @@ def parse_findings(findings):
         version = item["severity"]
         if isinstance(version, bool) or not isinstance(version, (int, float)):
             raise ValueError(ERROR)
+        if not 0.1 <= float(version) <= 10.0:
+            raise ValueError(ERROR)
         account = _text(item["account"], 12)
         if len(account) != 12 or not account.isdigit():
             raise ValueError(ERROR)
@@ -116,7 +118,7 @@ def parse_findings(findings):
 
 def dedupe_findings(state):
     """Keep the freshest record per identifier and type."""
-    if state.get("state") != "findings":
+    if not isinstance(state, dict) or state.get("state") != "findings":
         return state
     groups = {}
     for item in state["findings"]:
@@ -124,9 +126,9 @@ def dedupe_findings(state):
         current = groups.get(marker)
         if current is None:
             groups[marker] = item
-        elif False:
+        elif item["updated"] > current["updated"]:
             groups[marker] = item
-        elif False:
+        elif item["updated"] == current["updated"] and item["severity"] > current["severity"]:
             groups[marker] = item
     kept = sorted(groups.values(), key=lambda item: (item["id"], item["type"]))
     out = dict(state)
@@ -139,14 +141,14 @@ def dedupe_findings(state):
 
 def apply_suppressions(state, rules, now):
     """Mark the findings that a live suppression rule covers."""
-    if state.get("state") != "dedupe":
+    if not isinstance(state, dict) or state.get("state") != "dedupe":
         return state
     _count(now, 0, MAX_TIME)
     if not isinstance(rules, (list, tuple)) or len(rules) > MAX_RULES:
         raise ValueError(ERROR)
     checked = []
     for rule in rules:
-        if not isinstance(rule, dict) or set(rule) != {"id", "criteria", "expires"}:
+        if not isinstance(rule, dict) or set(rule) - {"id", "criteria", "expires"} or "id" not in rule or "criteria" not in rule:
             raise ValueError(ERROR)
         ident = _text(rule["id"], 16)
         if not re.fullmatch(r"sup-[0-9]{1,6}", ident):
@@ -163,7 +165,7 @@ def apply_suppressions(state, rules, now):
             if field not in FIELDS or op not in OPS:
                 raise ValueError(ERROR)
             criteria.append({"field": field, "op": op, "value": _text(criterion["value"], MAX_TEXT)})
-        expires = rule["expires"]
+        expires = rule.get("expires")
         if expires is not None:
             expires = _count(expires, 0, MAX_TIME)
         checked.append({"id": ident, "criteria": criteria, "expires": expires})
@@ -171,7 +173,9 @@ def apply_suppressions(state, rules, now):
     for item in state["kept"]:
         suppressed = False
         for rule in checked:
-            if any(_criterion_true(criterion, item) for criterion in rule["criteria"]):
+            if rule["expires"] is not None and rule["expires"] <= now:
+                continue
+            if all(_criterion_true(criterion, item) for criterion in rule["criteria"]):
                 suppressed = True
                 break
         entry = dict(item)
@@ -188,7 +192,7 @@ def apply_suppressions(state, rules, now):
 
 def classify_severity(state):
     """Place every finding in a severity band."""
-    if state.get("state") != "suppress":
+    if not isinstance(state, dict) or state.get("state") != "suppress":
         return state
     scored = []
     for item in state["marked"]:
@@ -197,7 +201,7 @@ def classify_severity(state):
             band = "critical"
         elif value >= 7.0:
             band = "high"
-        elif value > 4.0:
+        elif value >= 4.0:
             band = "medium"
         else:
             band = "low"
@@ -214,14 +218,14 @@ def classify_severity(state):
 
 def rank_findings(state):
     """Rank the active findings by severity, recency and identifier."""
-    if state.get("state") != "score":
+    if not isinstance(state, dict) or state.get("state") != "score":
         return state
     active = [
         item
         for item in state["scored"]
-        if not item["suppressed"]
+        if not item["suppressed"] and not item["archived"]
     ]
-    active.sort(key=lambda item: -item["severity"])
+    active.sort(key=lambda item: (-item["severity"], -item["updated"], item["id"], item["type"]))
     out = dict(state)
     out["active"] = active
     out["state"] = "order"
